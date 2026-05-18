@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+*.db
+
+# Virtual environments
+.venv
+.env
+.DS_Store
+
+# IDEA environments
+.idea/
+.vscode/
+
+logs/
+records/
+deploy/backend/**/*
+deploy/frontend/**/*
+.claude
