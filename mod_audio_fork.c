@@ -19,7 +19,10 @@ static void responseHandler(switch_core_session_t* session, const char * eventNa
 
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	if (json) switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "响应处理器: 发送事件载荷: %s.\n", json);
-	switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, eventName);
+	if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, eventName) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "响应处理器: 创建事件 %s 失败.\n", eventName);
+		return;
+	}
 	switch_channel_event_set_data(channel, event);
 	if (json) switch_event_add_body(event, "%s", json);
 	switch_event_fire(&event);
@@ -115,6 +118,7 @@ static switch_status_t start_capture(switch_core_session_t *session,
 
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "正在添加监听器 %s.\n", bugname);
 	if ((status = switch_core_media_bug_add(session, bugname, NULL, capture_callback, pUserData, 0, flags, &bug)) != SWITCH_STATUS_SUCCESS) {
+		fork_session_destroy(&pUserData);
 		return status;
 	}
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "正在设置监听器私有数据 %s.\n", bugname);

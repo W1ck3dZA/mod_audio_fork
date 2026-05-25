@@ -67,6 +67,7 @@ struct private_data {
   int has_set_aside_byte;
   int downscale_factor;
   SpeexResamplerState *bidirectional_audio_resampler;
+  switch_mutex_t *bidirectional_audio_resampler_mutex;
   int bidirectional_audio_enable;
 	int bidirectional_audio_stream;
   int bidirectional_audio_sample_rate;

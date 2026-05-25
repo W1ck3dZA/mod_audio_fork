@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.10)
 project(mod_audio_fork)
 
+option(MOD_AUDIO_FORK_ENABLE_AVX2 "Build mod_audio_fork with AVX2 instructions" OFF)
+option(MOD_AUDIO_FORK_ENABLE_SSE2 "Build mod_audio_fork with SSE2 instructions when AVX2 is disabled" ON)
+
 # 设置 C++ 标准
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -154,21 +157,27 @@ target_compile_options(mod_audio_fork PRIVATE
     $<$<C_COMPILER_ID:Clang>:-Wall -Wextra -fPIC -O2>
 )
 
-# 检查 AVX2 支持 - Ubuntu 22.04 通常支持此特性
+# SIMD 优化必须显式选择，避免模块部署到不支持 AVX2 的 CPU 后非法指令崩溃
 include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
-if(COMPILER_SUPPORTS_AVX2)
+if(MOD_AUDIO_FORK_ENABLE_AVX2)
+    check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+    if(NOT COMPILER_SUPPORTS_AVX2)
+        message(FATAL_ERROR "编译器不支持 -mavx2，但 MOD_AUDIO_FORK_ENABLE_AVX2=ON")
+    endif()
     target_compile_options(mod_audio_fork PRIVATE -mavx2)
     target_compile_definitions(mod_audio_fork PRIVATE USE_AVX2)
     message(STATUS "使用 AVX2 优化")
-else()
-    # 检查 SSE2 支持
+elseif(MOD_AUDIO_FORK_ENABLE_SSE2)
     check_cxx_compiler_flag("-msse2" COMPILER_SUPPORTS_SSE2)
     if(COMPILER_SUPPORTS_SSE2)
         target_compile_options(mod_audio_fork PRIVATE -msse2)
         target_compile_definitions(mod_audio_fork PRIVATE USE_SSE2)
         message(STATUS "使用 SSE2 优化")
+    else()
+        message(STATUS "编译器不支持 SSE2，禁用 SIMD 优化")
     endif()
+else()
+    message(STATUS "禁用 SIMD 优化")
 endif()
 
 # 链接库

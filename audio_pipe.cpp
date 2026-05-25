@@ -2,7 +2,9 @@
 #include <switch.h>
 
 #include <cassert>
+#include <algorithm>
 #include <iostream>
+#include <new>
 
 /* 丢弃超过此长度的套接字传入文本消息 */
 #define MAX_RECV_BUF_SIZE (65 * 1024 * 10)
@@ -273,26 +275,53 @@ int AudioPipe::lws_callback(struct lws *wsi,
         {
           std::lock_guard<std::mutex> lk(ap->m_text_mutex);
           if (!ap->m_metadata_list.empty()) {
-            const std::string& message = ap->m_metadata_list.front();
-            size_t totalLen = message.length() + LWS_PRE;
-            uint8_t* buf = (uint8_t*) malloc(totalLen);
-            if (!buf) {
-              switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                "AudioPipe: failed to alloc write buffer\n");
+            if (ap->m_text_write_buffer.empty()) {
+              const std::string& message = ap->m_metadata_list.front();
+              size_t totalLen = message.length() + LWS_PRE;
+              try {
+                ap->m_text_write_buffer.resize(totalLen);
+              } catch (const std::bad_alloc&) {
+                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+                  "AudioPipe: failed to alloc text write buffer\n");
+                return -1;
+              }
+              memcpy(ap->m_text_write_buffer.data() + LWS_PRE, message.c_str(), message.length());
+              ap->m_text_write_offset = 0;
+            }
+
+            size_t payloadLen = ap->m_text_write_buffer.size() - LWS_PRE;
+            if (payloadLen == 0) {
+              ap->m_text_write_buffer.clear();
+              ap->m_text_write_offset = 0;
+              ap->m_metadata_list.pop_front();
+              lws_callback_on_writable(wsi);
+              return 0;
+            }
+            size_t remaining = payloadLen - ap->m_text_write_offset;
+            size_t chunkLen = std::min(remaining, (size_t)(16 * 1024));
+            int writeFlags = ap->m_text_write_offset == 0 ? LWS_WRITE_TEXT : LWS_WRITE_CONTINUATION;
+            if (ap->m_text_write_offset + chunkLen < payloadLen) {
+              writeFlags |= LWS_WRITE_NO_FIN;
+            }
+            int m = lws_write(wsi,
+              ap->m_text_write_buffer.data() + LWS_PRE + ap->m_text_write_offset,
+              chunkLen,
+              (enum lws_write_protocol)writeFlags);
+
+            if (m < 0) {
+              switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                "AudioPipe: 文本帧发送失败，关闭连接\n");
               return -1;
             }
-            memcpy(buf + LWS_PRE, message.c_str(), message.length());
-            int n = message.length();
-            int m = lws_write(wsi, buf + LWS_PRE, n, LWS_WRITE_TEXT);
-            free(buf);
-
-            if (m < n) {
-              switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-                "AudioPipe: 文本帧未完整发送，关闭连接以避免重复发送\n");
-              return -1;
+            ap->m_text_write_offset += (size_t)m;
+            if ((size_t)m < chunkLen || ap->m_text_write_offset < payloadLen) {
+              lws_callback_on_writable(wsi);
+              return 0;
             }
 
             // 移除已成功发送的消息
+            ap->m_text_write_buffer.clear();
+            ap->m_text_write_offset = 0;
             ap->m_metadata_list.pop_front();
             // 如果还有更多消息则请求另一个可写事件
             lws_callback_on_writable(wsi);
@@ -634,6 +663,7 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port, cons
   int sslFlags, size_t bufLen, size_t minFreespace, const char* username, const char* password, char* bugname,
   int bidirectional_audio_stream, notifyHandler_t callback) :
   m_state(LWS_CLIENT_IDLE), m_uuid(uuid), m_host(host), m_bugname(bugname), m_port(port), m_path(path),
+  m_text_write_offset(0),
   m_sslFlags(sslFlags), m_wsi(nullptr), m_audio_buffer_max_len(bufLen),
   m_audio_buffer_write_offset(LWS_PRE), m_audio_buffer_min_freespace(minFreespace),
   m_recv_buf(nullptr), m_recv_buf_ptr(nullptr),
@@ -714,9 +744,26 @@ void AudioPipe::bufferForSending(const char* text) {
     std::lock_guard<std::mutex> lk(m_text_mutex);
     if (m_metadata_list.size() >= 100) {
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "%s 元数据队列已满，丢弃最旧消息\n", m_uuid.c_str());
-      m_metadata_list.pop_front();
+      if (!m_text_write_buffer.empty()) {
+        if (m_metadata_list.size() > 1) {
+          auto it = m_metadata_list.begin();
+          ++it;
+          m_metadata_list.erase(it);
+        }
+        else {
+          return;
+        }
+      }
+      else {
+        m_metadata_list.pop_front();
+      }
     }
-    m_metadata_list.emplace_back(text);
+    try {
+      m_metadata_list.emplace_back(text);
+    } catch (const std::bad_alloc&) {
+      switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "%s 元数据入队失败：内存不足\n", m_uuid.c_str());
+      return;
+    }
   }
   addPendingWrite(this);
 }

@@ -17,6 +17,7 @@
 #include <sstream>
 #include <regex>
 #include <iterator>
+#include <new>
 
 #include "base64.hpp"
 #include "parser.hpp"
@@ -111,8 +112,11 @@ namespace {
   switch_status_t processIncomingBinary(private_t* tech_pvt, switch_core_session_t* session, const char* message, size_t dataLength) {
     std::vector<std::pair<std::string, int>> pendingMarkEvents;
     std::vector<int16_t> inputSamples;
-    SpeexResamplerState* resampler = nullptr;
-    if (tech_pvt->mutex) switch_mutex_lock(tech_pvt->mutex);
+    std::vector<int16_t> out;
+
+    if (tech_pvt->mutex && switch_mutex_lock(tech_pvt->mutex) != SWITCH_STATUS_SUCCESS) {
+      return SWITCH_STATUS_FALSE;
+    }
     switch_channel_t *channel = switch_core_session_get_channel(session);
     if (switch_channel_get_private(channel, tech_pvt->bugname) == nullptr) {
       if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
@@ -124,16 +128,22 @@ namespace {
 
     // 仅在需要拼接预留字节或保存奇数字节时分配临时缓冲。
     if (tech_pvt->has_set_aside_byte || (dataLength % 2 != 0)) {
-      scratch.reserve(dataLength + 1);
-      if (tech_pvt->has_set_aside_byte) {
-        scratch.push_back(tech_pvt->set_aside_byte);
-        tech_pvt->has_set_aside_byte = false;
-      }
-      scratch.insert(scratch.end(), message, message + dataLength);
-      if (scratch.size() % 2 != 0) {
-        tech_pvt->set_aside_byte = scratch.back();
-        tech_pvt->has_set_aside_byte = true;
-        scratch.pop_back();
+      try {
+        scratch.reserve(dataLength + 1);
+        if (tech_pvt->has_set_aside_byte) {
+          scratch.push_back(tech_pvt->set_aside_byte);
+          tech_pvt->has_set_aside_byte = false;
+        }
+        scratch.insert(scratch.end(), message, message + dataLength);
+        if (scratch.size() % 2 != 0) {
+          tech_pvt->set_aside_byte = scratch.back();
+          tech_pvt->has_set_aside_byte = true;
+          scratch.pop_back();
+        }
+      } catch (const std::bad_alloc&) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%u) 拼接二进制音频帧时内存不足\n", tech_pvt->id);
+        if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_STATUS_FALSE;
       }
       audioData = scratch.data();
       audioDataLength = scratch.size();
@@ -151,6 +161,10 @@ namespace {
     // 访问预缓冲区
     CircularBuffer_t* cBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
     CircularBuffer_t* playoutBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+    if (!cBuffer || !playoutBuffer) {
+      if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+      return SWITCH_STATUS_FALSE;
+    }
 
     std::deque<std::string>* pVecMarksInInventory = nullptr;
     std::deque<std::string>* pVecMarksInUse = nullptr;
@@ -160,16 +174,31 @@ namespace {
 
       // 记录标记位置到带外数据结构
       if (tech_pvt->pMarkerPositions == nullptr) {
-        tech_pvt->pMarkerPositions = new std::vector<std::pair<size_t, std::string>>();
+        tech_pvt->pMarkerPositions = new (std::nothrow) std::vector<std::pair<size_t, std::string>>();
+        if (!tech_pvt->pMarkerPositions) {
+          switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+            "(%u) 分配标记位置缓冲区失败，丢弃待登记标记\n", tech_pvt->id);
+          pVecMarksInInventory->clear();
+          if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+          return SWITCH_STATUS_FALSE;
+        }
       }
       auto* markers = static_cast<std::vector<std::pair<size_t, std::string>>*>(tech_pvt->pMarkerPositions);
-      for (auto& markName : *pVecMarksInInventory) {
-        markers->push_back({playoutBuffer->size() + cBuffer->size(), markName});
-      }
+      try {
+        for (auto& markName : *pVecMarksInInventory) {
+          markers->push_back({playoutBuffer->size() + cBuffer->size(), markName});
+        }
 
-      // 将库存移至使用中
-      pVecMarksInUse->insert(pVecMarksInUse->end(), pVecMarksInInventory->begin(), pVecMarksInInventory->end());
-      pVecMarksInInventory->clear();
+        // 将库存移至使用中
+        pVecMarksInUse->insert(pVecMarksInUse->end(), pVecMarksInInventory->begin(), pVecMarksInInventory->end());
+        pVecMarksInInventory->clear();
+      } catch (const std::bad_alloc&) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+          "(%u) 登记标记时内存不足，丢弃待登记标记\n", tech_pvt->id);
+        pVecMarksInInventory->clear();
+        if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_STATUS_FALSE;
+      }
     }
 
     // 将数据追加到预缓冲区
@@ -185,48 +214,42 @@ namespace {
 
     //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "预缓冲数据采样数 %u 已超过阈值 %u，准备播放。\n", cBuffer->size(), tech_pvt->streamingPreBufSize);
 
-    // tech_pvt->streamingPreBufSize = 320 * tech_pvt->downscale_factor * 2; // 已移除动态调整大小
-
-    // 检查降采样因子
-    size_t downsample_factor = tech_pvt->downscale_factor;
-
-    // 计算可以被降采样因子整除的采样数
-    size_t numCompleteSamples = (cBuffer->size() / downsample_factor) * downsample_factor;
-
-    // 处理剩余采样
-    std::vector<uint16_t> leftoverSamples;
-    size_t numLeftoverSamples = cBuffer->size() - numCompleteSamples;
-    if (numLeftoverSamples > 0) {
-        leftoverSamples.assign(cBuffer->end() - numLeftoverSamples, cBuffer->end());
-        cBuffer->resize(numCompleteSamples);
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "由于降采样，临时移除 %u 个剩余采样。\n", numLeftoverSamples);
-    }
-
     if (cBuffer->size() > 0) {
       uint16_t* linear = cBuffer->linearize();
       const int16_t* linear16 = reinterpret_cast<const int16_t*>(linear);
-      inputSamples.assign(linear16, linear16 + cBuffer->size());
+      try {
+        inputSamples.assign(linear16, linear16 + cBuffer->size());
+      } catch (const std::bad_alloc&) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%u) 复制预缓冲音频时内存不足\n", tech_pvt->id);
+        if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_STATUS_FALSE;
+      }
     }
-    resampler = tech_pvt->bidirectional_audio_resampler;
     cBuffer->clear();
 
-    // 将剩余采样放回预缓冲区以备下次使用
-    if (!leftoverSamples.empty()) {
-        cBuffer->insert(cBuffer->end(), leftoverSamples.begin(), leftoverSamples.end());
-        //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "将 %u 个剩余采样放回预缓冲区。\n", leftoverSamples.size());
+    SpeexResamplerState* bidirectionalResampler = tech_pvt->bidirectional_audio_resampler;
+    int outputSampling = tech_pvt->sampling;
+    int inputSampling = tech_pvt->bidirectional_audio_sample_rate;
+    bool resamplerLocked = false;
+    if (bidirectionalResampler) {
+      if (!tech_pvt->bidirectional_audio_resampler_mutex ||
+          switch_mutex_lock(tech_pvt->bidirectional_audio_resampler_mutex) != SWITCH_STATUS_SUCCESS) {
+        if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_STATUS_FALSE;
+      }
+      resamplerLocked = true;
     }
+    if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
 
     // 必要时重采样
-    std::vector<int16_t> out;
     try {
-      if (resampler) {
+      if (bidirectionalResampler) {
         const int16_t* in = inputSamples.data();
         size_t inSampleCount = inputSamples.size();
         size_t outCapacity = inSampleCount;
-        if (tech_pvt->bidirectional_audio_sample_rate > 0 &&
-            tech_pvt->sampling > tech_pvt->bidirectional_audio_sample_rate) {
-          outCapacity = ((inSampleCount * (size_t)tech_pvt->sampling) /
-            (size_t)tech_pvt->bidirectional_audio_sample_rate) + 256;
+        if (inputSampling > 0 && outputSampling > inputSampling) {
+          outCapacity = ((inSampleCount * (size_t)outputSampling) /
+            (size_t)inputSampling) + 256;
         }
         else {
           outCapacity += 256;
@@ -238,7 +261,7 @@ namespace {
 
         //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "重采样 %u 个采样到可容纳 %u 个采样的缓冲区\n", in.size(), out_len);
 
-        speex_resampler_process_interleaved_int(resampler, in, &in_len, out.data(), &out_len);
+        speex_resampler_process_interleaved_int(bidirectionalResampler, in, &in_len, out.data(), &out_len);
 
         // 调整输出缓冲区大小以匹配重采样器的输出长度
         //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "将输出缓冲区从 %u 调整为 %u 个采样\n", in.size(), out_len);
@@ -251,21 +274,29 @@ namespace {
       }
     } catch (const std::exception& e) {
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "重采样传入二进制消息时出错：%s\n", e.what());
-      if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+      if (resamplerLocked) switch_mutex_unlock(tech_pvt->bidirectional_audio_resampler_mutex);
       return SWITCH_STATUS_FALSE;
     } catch (...) {
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "重采样传入二进制消息时出错\n");
-      if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+      if (resamplerLocked) switch_mutex_unlock(tech_pvt->bidirectional_audio_resampler_mutex);
       return SWITCH_STATUS_FALSE;
     }
+    if (resamplerLocked) switch_mutex_unlock(tech_pvt->bidirectional_audio_resampler_mutex);
 
     {
+      if (tech_pvt->mutex && switch_mutex_lock(tech_pvt->mutex) != SWITCH_STATUS_SUCCESS) {
+        return SWITCH_STATUS_FALSE;
+      }
       try {
         if (!sessionBugStillActive(session, tech_pvt)) {
           if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
           return SWITCH_STATUS_FALSE;
         }
-        CircularBuffer_t* playoutBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+        playoutBuffer = static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+        if (!playoutBuffer) {
+          if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
+          return SWITCH_STATUS_FALSE;
+        }
         // 将数据推入缓冲区
         appendSamplesBounded(tech_pvt, playoutBuffer, out.begin(), out.end(), "playout buffer", true, &pendingMarkEvents);
         //switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "已追加 %zu 个16位采样到播放缓冲区。\n", out.size());
@@ -388,12 +419,32 @@ namespace {
             dropMark = markCountExceeded(tech_pvt);
             if (!dropMark) {
               if (nullptr == tech_pvt->pVecMarksInInventory) {
-                tech_pvt->pVecMarksInInventory = static_cast<void *>(new std::deque<std::string>());
-                tech_pvt->pVecMarksInUse = static_cast<void *>(new std::deque<std::string>());
-                tech_pvt->pVecMarksCleared = static_cast<void *>(new std::deque<std::string>());
+                try {
+                  tech_pvt->pVecMarksInInventory = static_cast<void *>(new std::deque<std::string>());
+                  tech_pvt->pVecMarksInUse = static_cast<void *>(new std::deque<std::string>());
+                  tech_pvt->pVecMarksCleared = static_cast<void *>(new std::deque<std::string>());
+                } catch (const std::bad_alloc&) {
+                  delete static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInInventory);
+                  delete static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInUse);
+                  delete static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksCleared);
+                  tech_pvt->pVecMarksInInventory = nullptr;
+                  tech_pvt->pVecMarksInUse = nullptr;
+                  tech_pvt->pVecMarksCleared = nullptr;
+                  dropMark = true;
+                  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+                    "(%u) 分配标记队列失败，丢弃标记 %s\n", tech_pvt->id, cJSON_GetStringValue(name));
+                }
               }
-              std::deque<std::string>* pVec = static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInInventory);
-              pVec->push_back(name->valuestring);
+              if (!dropMark) {
+                std::deque<std::string>* pVec = static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInInventory);
+                try {
+                  pVec->push_back(name->valuestring);
+                } catch (const std::bad_alloc&) {
+                  dropMark = true;
+                  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+                    "(%u) 保存标记时内存不足，丢弃标记 %s\n", tech_pvt->id, cJSON_GetStringValue(name));
+                }
+              }
             }
             if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
             if (dropMark) {
@@ -568,18 +619,30 @@ namespace {
     tech_pvt->downscale_factor = 1;
     tech_pvt->raw_write_codec_initialized = 0;
     tech_pvt->write_ts = 0;
-    if (bidirectional_audio_sample_rate > sampling) {
-      tech_pvt->downscale_factor = bidirectional_audio_sample_rate / sampling;
-      switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "降采样因子为 %d\n", tech_pvt->downscale_factor);
+    {
+      int incomingRate = bidirectional_audio_sample_rate > 0 ? bidirectional_audio_sample_rate : sampling;
+      tech_pvt->streamingPreBufSize = std::max(1, incomingRate * 120 / 1000); // 最小120ms预缓冲
     }
-    tech_pvt->streamingPreBufSize = 320 * tech_pvt->downscale_factor * 6; // 最小120ms预缓冲
     {
       size_t playoutCapacity = std::min((size_t)MAX_CIRCULAR_BUFFER_CAPACITY,
         std::max((size_t)8192, (size_t)sampling * (size_t)nAudioBufferSecs));
       size_t preBufferCapacity = std::min((size_t)MAX_CIRCULAR_BUFFER_CAPACITY,
         std::max((size_t)8192, (size_t)tech_pvt->streamingPreBufSize * 4));
-      tech_pvt->streamingPlayoutBuffer = (void *) new CircularBuffer_t(playoutCapacity);
-      tech_pvt->streamingPreBuffer = (void *) new CircularBuffer_t(preBufferCapacity);
+      try {
+        tech_pvt->streamingPlayoutBuffer = (void *) new CircularBuffer_t(playoutCapacity);
+        tech_pvt->streamingPreBuffer = (void *) new CircularBuffer_t(preBufferCapacity);
+      } catch (const std::bad_alloc&) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "分配双向音频缓冲区时内存不足\n");
+        if (tech_pvt->streamingPlayoutBuffer) {
+          delete static_cast<CircularBuffer_t*>(tech_pvt->streamingPlayoutBuffer);
+          tech_pvt->streamingPlayoutBuffer = nullptr;
+        }
+        if (tech_pvt->streamingPreBuffer) {
+          delete static_cast<CircularBuffer_t*>(tech_pvt->streamingPreBuffer);
+          tech_pvt->streamingPreBuffer = nullptr;
+        }
+        return SWITCH_STATUS_FALSE;
+      }
     }
     tech_pvt->pVecMarksInInventory = nullptr;
     tech_pvt->pVecMarksInUse = nullptr;
@@ -595,8 +658,14 @@ namespace {
 
     size_t buflen = LWS_PRE + (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * 1000 / RTP_PACKETIZATION_PERIOD * nAudioBufferSecs);
 
-    drachtio::AudioPipe* ap = new drachtio::AudioPipe(tech_pvt->sessionId, host, port, path, sslFlags,
-      buflen, read_impl.decoded_bytes_per_packet, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
+    drachtio::AudioPipe* ap = nullptr;
+    try {
+      ap = new drachtio::AudioPipe(tech_pvt->sessionId, host, port, path, sslFlags,
+        buflen, read_impl.decoded_bytes_per_packet, username, password, bugname, bidirectional_audio_stream_enable, eventCallback);
+    } catch (const std::bad_alloc&) {
+      switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "分配AudioPipe时内存不足\n");
+      return SWITCH_STATUS_FALSE;
+    }
     if (!ap) {
       switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "分配AudioPipe时出错\n");
       return SWITCH_STATUS_FALSE;
@@ -605,6 +674,7 @@ namespace {
     tech_pvt->pAudioPipe = static_cast<void *>(ap);
 
     switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
+    switch_mutex_init(&tech_pvt->bidirectional_audio_resampler_mutex, SWITCH_MUTEX_NESTED, switch_core_session_get_pool(session));
 
     if (desiredSampling != sampling) {
       switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%u) 从 %u 重采样到 %u\n", tech_pvt->id, sampling, desiredSampling);
@@ -644,8 +714,14 @@ namespace {
       tech_pvt->resampler = nullptr;
     }
     if (tech_pvt->bidirectional_audio_resampler) {
+      if (tech_pvt->bidirectional_audio_resampler_mutex) {
+        switch_mutex_lock(tech_pvt->bidirectional_audio_resampler_mutex);
+      }
       speex_resampler_destroy(tech_pvt->bidirectional_audio_resampler);
       tech_pvt->bidirectional_audio_resampler = nullptr;
+      if (tech_pvt->bidirectional_audio_resampler_mutex) {
+        switch_mutex_unlock(tech_pvt->bidirectional_audio_resampler_mutex);
+      }
     }
     if (tech_pvt->raw_write_codec_initialized) {
       switch_core_codec_destroy(&tech_pvt->raw_write_codec);
@@ -846,6 +922,14 @@ extern "C" {
     return SWITCH_STATUS_SUCCESS;
   }
 
+  switch_status_t fork_session_destroy(void **ppUserData) {
+    if (!ppUserData || !*ppUserData) return SWITCH_STATUS_FALSE;
+    private_t *tech_pvt = static_cast<private_t *>(*ppUserData);
+    *ppUserData = nullptr;
+    destroy_tech_pvt(tech_pvt);
+    return SWITCH_STATUS_SUCCESS;
+  }
+
    switch_status_t fork_session_connect(void **ppUserData) {
     private_t *tech_pvt = static_cast<private_t *>(*ppUserData);
     if (tech_pvt->mutex) switch_mutex_lock(tech_pvt->mutex);
@@ -932,7 +1016,9 @@ extern "C" {
     if (!tech_pvt) return SWITCH_STATUS_FALSE;
 
     switch_core_media_bug_flush(bug);
+    if (tech_pvt->mutex) switch_mutex_lock(tech_pvt->mutex);
     tech_pvt->audio_paused = pause;
+    if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
     return SWITCH_STATUS_SUCCESS;
   }
 
@@ -947,9 +1033,8 @@ extern "C" {
 
     if (!tech_pvt) return SWITCH_STATUS_FALSE;
 
-    tech_pvt->graceful_shutdown = 1;
-
     if (tech_pvt->mutex) switch_mutex_lock(tech_pvt->mutex);
+    tech_pvt->graceful_shutdown = 1;
     drachtio::AudioPipe *pAudioPipe = static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
     if (pAudioPipe) pAudioPipe->do_graceful_shutdown();
     if (tech_pvt->mutex) switch_mutex_unlock(tech_pvt->mutex);
@@ -960,9 +1045,13 @@ extern "C" {
   switch_bool_t fork_frame(switch_core_session_t *session, switch_media_bug_t *bug) {
     private_t* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
 
-    if (!tech_pvt || tech_pvt->audio_paused || tech_pvt->graceful_shutdown) return SWITCH_TRUE;
+    if (!tech_pvt) return SWITCH_TRUE;
 
     if (switch_mutex_trylock(tech_pvt->mutex) == SWITCH_STATUS_SUCCESS) {
+      if (tech_pvt->audio_paused || tech_pvt->graceful_shutdown) {
+        switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_TRUE;
+      }
       if (!tech_pvt->pAudioPipe) {
         switch_mutex_unlock(tech_pvt->mutex);
         return SWITCH_TRUE;
@@ -1063,10 +1152,23 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
     std::vector<std::pair<std::string, int>> pendingMarkEvents;
     call_count.fetch_add(1, std::memory_order_relaxed);
 
-    // 使用阻塞锁 - 对同步至关重要
-    switch_mutex_lock(tech_pvt->mutex);
+    if (switch_mutex_trylock(tech_pvt->mutex) != SWITCH_STATUS_SUCCESS) {
+        switch_frame_t* rframe = switch_core_media_bug_get_write_replace_frame(bug);
+        if (rframe && rframe->data && rframe->samples > 0) {
+            memset(rframe->data, 0, rframe->samples * sizeof(int16_t));
+            rframe->channels = 1;
+            rframe->datalen = rframe->samples * sizeof(int16_t);
+            switch_core_media_bug_set_write_replace_frame(bug, rframe);
+        }
+        underrun_count.fetch_add(1, std::memory_order_relaxed);
+        return SWITCH_TRUE;
+    }
 
     CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
+    if (!cBuffer) {
+        switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_TRUE;
+    }
 
     if ((call_count.load(std::memory_order_relaxed) % 50) == 0) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
@@ -1078,6 +1180,10 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
     if (tech_pvt->clear_bidirectional_audio_buffer) {
         cBuffer->clear();
         tech_pvt->clear_bidirectional_audio_buffer = false;
+        if (tech_pvt->pMarkerPositions) {
+            auto* markers = static_cast<std::vector<std::pair<size_t, std::string>>*>(tech_pvt->pMarkerPositions);
+            markers->clear();
+        }
 
         // 处理已清除的标记
         if (nullptr != tech_pvt->pVecMarksInInventory) {
@@ -1107,6 +1213,10 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
         if (rframe && rframe->datalen > 0) {
             int16_t *fp = reinterpret_cast<int16_t*>(rframe->data);
             int samples_needed = rframe->samples;
+            if (!fp || samples_needed <= 0) {
+                switch_mutex_unlock(tech_pvt->mutex);
+                return SWITCH_TRUE;
+            }
 
             // 检查可用数据
             int samplesToCopy = std::min(static_cast<int>(cBuffer->size()), samples_needed);
@@ -1115,6 +1225,12 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
                 // 用静音准备数据
                 int16_t data[MAX_DUB_FRAME_SAMPLES];
                 if (samples_needed > MAX_DUB_FRAME_SAMPLES) {
+                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                                     "(%u) 写替换帧过大：%d samples，输出静音\n", tech_pvt->id, samples_needed);
+                    memset(fp, 0, samples_needed * sizeof(int16_t));
+                    rframe->channels = 1;
+                    rframe->datalen = samples_needed * sizeof(int16_t);
+                    switch_core_media_bug_set_write_replace_frame(bug, rframe);
                     switch_mutex_unlock(tech_pvt->mutex);
                     for (auto& markEvent : pendingMarkEvents) {
                         send_mark_event(tech_pvt, markEvent.first.c_str(), markEvent.second);

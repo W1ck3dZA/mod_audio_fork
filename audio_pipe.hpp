@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <thread>
+#include <vector>
 
 #include <libwebsockets.h>
 
@@ -135,6 +136,8 @@ namespace drachtio {
     unsigned int m_port;
     std::string m_path;
     std::list<std::string> m_metadata_list;
+    std::vector<uint8_t> m_text_write_buffer;
+    size_t m_text_write_offset;
     std::mutex m_text_mutex;
     std::mutex m_audio_mutex;
     int m_sslFlags;
