@@ -82,6 +82,17 @@ class AudioPipe {
 
   bool close();
 
+  // Reference-counted lifetime to eliminate the double-free between the LWS
+  // close path and the FS session-cleanup path. The object is constructed with
+  // refcount 1 (held by the FS/tech_pvt side). connect() adds a second ref held
+  // by the LWS thread while the pipe is handed to it. Whichever owner releases
+  // last deletes the object, so neither thread ever frees a pointer the other
+  // is still using.
+  void addRef(void) { m_refcount.fetch_add(1, std::memory_order_relaxed); }
+  void release(void) {
+    if (m_refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
+
   // no default constructor or copying
   AudioPipe() = delete;
   AudioPipe(const AudioPipe&) = delete;
@@ -111,6 +122,8 @@ class AudioPipe {
   static void addPendingDisconnect(AudioPipe* ap);
   static void addPendingWrite(AudioPipe* ap);
   static void removePendingConnect(AudioPipe* ap);
+  static void removePendingDisconnect(AudioPipe* ap);
+  static void removePendingWrite(AudioPipe* ap);
   static void processPendingConnects(lws_per_vhost_data* vhd);
   static void processPendingDisconnects(lws_per_vhost_data* vhd);
   static void processPendingWrites(void);
@@ -119,6 +132,7 @@ class AudioPipe {
 
   std::atomic<LwsState_t>
       m_state;  // BUG-20 fix: use atomic to prevent data race across threads
+  std::atomic<int> m_refcount;  // 2-owner refcount (FS side + LWS side)
   std::string m_uuid;
   std::string m_host;
   std::string m_bugname;

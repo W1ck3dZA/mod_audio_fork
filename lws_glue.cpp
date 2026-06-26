@@ -224,10 +224,10 @@ static void eventCallback(const char *sessionId, const char *bugname,
             tech_pvt->responseHandler(session, EVENT_CONNECT_SUCCESS, NULL);
             break;
           case drachtio::AudioPipe::CONNECT_FAIL: {
-            // first thing: we can no longer access the AudioPipe
+            // The AudioPipe stays alive via the FS-side reference until
+            // session cleanup releases it; do not clear pAudioPipe here.
             std::stringstream json;
             json << "{\"reason\":\"" << message << "\"}";
-            tech_pvt->pAudioPipe = nullptr;
             tech_pvt->responseHandler(session, EVENT_CONNECT_FAIL,
                                       (char *)json.str().c_str());
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
@@ -235,16 +235,12 @@ static void eventCallback(const char *sessionId, const char *bugname,
                               message);
           } break;
           case drachtio::AudioPipe::CONNECTION_DROPPED:
-            // first thing: we can no longer access the AudioPipe
-            tech_pvt->pAudioPipe = nullptr;
             tech_pvt->responseHandler(session, EVENT_DISCONNECT, NULL);
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                               SWITCH_LOG_NOTICE,
                               "connection dropped from far end\n");
             break;
           case drachtio::AudioPipe::CONNECTION_CLOSED_GRACEFULLY:
-            // first thing: we can no longer access the AudioPipe
-            tech_pvt->pAudioPipe = nullptr;
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                               SWITCH_LOG_DEBUG,
                               "connection closed gracefully\n");
@@ -395,7 +391,11 @@ void destroy_tech_pvt(private_t *tech_pvt) {
   if (tech_pvt->pAudioPipe) {
     drachtio::AudioPipe *pAudioPipe =
         static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
-    delete pAudioPipe;
+    // Release the FS-side reference. If the LWS thread already released its
+    // reference (connection dropped/failed/closed), this frees the object;
+    // otherwise the LWS thread frees it later. Either way it is freed exactly
+    // once.
+    pAudioPipe->release();
     tech_pvt->pAudioPipe = nullptr;
   }
   if (tech_pvt->resampler) {
@@ -652,15 +652,12 @@ switch_status_t inject_session_cleanup(switch_core_session_t *session,
     }
   }
 
-  // delete any temp files
+  // Request teardown of the websocket connection. This is safe even if the LWS
+  // thread already closed/freed its side, because the FS side still holds a
+  // reference to the AudioPipe (released below in destroy_tech_pvt). The actual
+  // free happens exactly once when the last reference is released.
   if (pAudioPipe) {
-    // BUG-35 fix: close() returns true when LWS thread will handle AudioPipe
-    // cleanup (CONNECTED/CONNECTING states), false when caller should delete
-    // (IDLE state)
-    bool lwsCleanup = pAudioPipe->close();
-    if (lwsCleanup) {
-      tech_pvt->pAudioPipe = nullptr;
-    }
+    pAudioPipe->close();
   }
 
   switch_mutex_unlock(tech_pvt->mutex);

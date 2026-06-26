@@ -103,8 +103,8 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
         ap->m_state = LWS_CLIENT_FAILED;
         ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(),
                        AudioPipe::CONNECT_FAIL, (char*)in, NULL, len);
-        delete ap;  // BUG-05 fix: free AudioPipe on connection failure to
-                    // prevent memory leak
+        ap->release();  // release the LWS-side reference taken in connect();
+                        // the FS side still holds its own reference
       } else {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -167,7 +167,8 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       // pointer or reference to this object must treat is as no longer valid
 
       *ppAp = NULL;
-      delete ap;
+      ap->release();  // release the LWS-side reference taken in connect();
+                      // the FS side deletes via its own reference on cleanup
     } break;
 
     case LWS_CALLBACK_CLIENT_RECEIVE: {
@@ -379,6 +380,16 @@ void AudioPipe::removePendingConnect(AudioPipe* ap) {
   pendingConnects.remove(ap);
 }
 
+void AudioPipe::removePendingDisconnect(AudioPipe* ap) {
+  std::lock_guard<std::mutex> guard(mutex_disconnects);
+  pendingDisconnects.remove(ap);
+}
+
+void AudioPipe::removePendingWrite(AudioPipe* ap) {
+  std::lock_guard<std::mutex> guard(mutex_writes);
+  pendingWrites.remove(ap);
+}
+
 void AudioPipe::addPendingConnect(AudioPipe* ap) {
   {
     std::lock_guard<std::mutex> guard(mutex_connects);
@@ -490,6 +501,7 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port,
                      const char* password, char* bugname,
                      int bidirectional_audio_stream, notifyHandler_t callback)
     : m_state(LWS_CLIENT_IDLE),
+      m_refcount(1),  // FS/tech_pvt side holds the initial reference
       m_uuid(uuid),
       m_host(host),
       m_bugname(bugname),
@@ -503,6 +515,12 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port,
       m_vhd(nullptr),
       m_callback(callback),
       m_gracefulShutdown(false) {
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                    "%s AudioPipe::AudioPipe this=%p host=%s port=%u path=%s "
+                    "bufLen=%lu minFreespace=%lu\n",
+                    m_uuid.c_str(), this, m_host.c_str(), m_port,
+                    m_path.c_str(), (unsigned long)m_audio_buffer_max_len,
+                    (unsigned long)m_audio_buffer_min_freespace);
   if (username && password) {
     m_username.assign(username);
     m_password.assign(password);
@@ -511,10 +529,16 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port,
   m_audio_buffer = new uint8_t[m_audio_buffer_max_len];
 }
 AudioPipe::~AudioPipe() {
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                    "%s AudioPipe::~AudioPipe this=%p state=%d\n",
+                    m_uuid.c_str(), this, (int)m_state.load());
   if (m_audio_buffer) delete[] m_audio_buffer;
 }
 
-void AudioPipe::connect(void) { addPendingConnect(this); }
+void AudioPipe::connect(void) {
+  addRef();  // LWS thread now holds a reference until it is done with the pipe
+  addPendingConnect(this);
+}
 
 bool AudioPipe::connect_client(struct lws_per_vhost_data* vhd) {
   // BUG-16 fix: replace assert with runtime check to protect production builds
@@ -549,7 +573,21 @@ bool AudioPipe::connect_client(struct lws_per_vhost_data* vhd) {
                     "%s attempting connection, wsi is %p\n", m_uuid.c_str(),
                     m_wsi);
 
-  return nullptr != m_wsi;
+  if (!m_wsi) {
+    // lws_client_connect_via_info() can fail synchronously. In that case no
+    // CLIENT_CONNECTION_ERROR / CLIENT_CLOSED callback will arrive to remove
+    // this pipe from pending lists or release the LWS-side reference taken in
+    // connect(), so do both here.
+    removePendingConnect(this);
+    removePendingDisconnect(this);
+    removePendingWrite(this);
+    m_state = LWS_CLIENT_FAILED;
+    m_vhd = nullptr;
+    release();
+    return false;
+  }
+
+  return true;
 }
 
 void AudioPipe::unlockAudioBuffer() {
@@ -565,9 +603,12 @@ bool AudioPipe::close() {
     return true;
   }
   if (state == LWS_CLIENT_IDLE) {
-    // Connection not yet attempted - remove from pending list
+    // Connection not yet attempted - remove from pending list. The LWS thread
+    // will never see this pipe, so release the LWS-side reference taken in
+    // connect() here; the FS side still owns its own reference.
     removePendingConnect(this);
     m_state = LWS_CLIENT_FAILED;
+    release();
     return false;
   }
   return false;
