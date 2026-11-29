@@ -218,6 +218,15 @@ See [BUILD.md](BUILD.md) for detailed build instructions.
 
 ### Quick Start
 
+For the media nodes (FreeSWITCH 1.11.4 on Debian 13), build and test in Docker; see [BUILD.md](BUILD.md#in-docker-for-the-media-nodes):
+
+```bash
+docker build -f docker/build.Dockerfile -t mod-audio-fork-build .
+docker run --rm -v "$PWD/dist:/out" mod-audio-fork-build        # dist/mod_audio_fork-1.0.0-fs1.11.4-trixie-amd64.tar.gz
+```
+
+On a host with FreeSWITCH and its headers already installed:
+
 ```bash
 # Install dependencies, build, and install
 chmod +x build.sh
