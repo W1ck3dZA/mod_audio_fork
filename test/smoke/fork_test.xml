@@ -1,0 +1,13 @@
+<!--
+  Smoke-test extension, in the public context. The call arrives over SIP from this same FreeSWITCH
+  (internal profile -> external profile on 5080). The far end answers and plays a steady tone, so the
+  forked audio has a known, non-silent channel.
+-->
+<include>
+  <extension name="fork_test_tone">
+    <condition field="destination_number" expression="^fork_tone$">
+      <action application="answer"/>
+      <action application="playback" data="tone_stream://%(1000,0,440);loops=-1"/>
+    </condition>
+  </extension>
+</include>

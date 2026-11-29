@@ -30,6 +30,28 @@ sudo apt-get install -y cmake build-essential libwebsockets-dev libboost-all-dev
 
 ## Building
 
+### In Docker, for the media nodes
+
+This builds against FreeSWITCH 1.11.4 built from source on Debian 13 (trixie), the release the media nodes run. The FreeSWITCH image comes from W1ck3dZA/mod_classify (`docker/freeswitch.Dockerfile`), so both modules build against the same headers.
+
+```bash
+# in mod_classify, once (about 15 minutes):
+docker build -f docker/freeswitch.Dockerfile -t mod-classify-fs:1.11.4 docker
+# here:
+docker build -f docker/build.Dockerfile -t mod-audio-fork-build .
+docker run --rm -v "$PWD/dist:/out" mod-audio-fork-build          # dist/mod_audio_fork-1.0.0-fs1.11.4-trixie-amd64.tar.gz
+docker build -f test/smoke/Dockerfile -t mod-audio-fork-smoke .
+docker network create fork-smoke && docker run --rm --network fork-smoke mod-audio-fork-smoke
+```
+
+The package holds the module, `RUNTIME-PACKAGES.txt` (the Debian packages it needs, such as `libwebsockets19t64`) and `INSTALL.txt`. It only loads into the FreeSWITCH release it was built for: for another, build that FreeSWITCH image and pass `--build-arg FS_IMAGE=mod-classify-fs:<version>`. The build uses AVX2 when the build host has it, so run the package only on CPUs with AVX2.
+
+The smoke test places a real bridged SIP call through FreeSWITCH (both far ends play a 440 Hz tone), forks leg A in stereo at 16 kHz with JSON metadata to a websocket server, and checks the subprotocol, the metadata, the amount of audio (4 s forked must arrive as 4 s), the tone on both channels, and that FreeSWITCH survives the hangup.
+
+Known behaviour, found with it: in `stereo` or `mixed` mode the module sends no audio while one direction of the call is silent (a leg that writes nothing gave 0 bytes; `mono` gave the full stream). On a bridged call with audio both ways it is exact.
+
+### On a host
+
 ### Using build.sh (Recommended)
 
 The `build.sh` script handles dependencies, building, and installation:
