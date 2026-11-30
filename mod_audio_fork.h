@@ -70,6 +70,8 @@ struct private_data {
 	int bidirectional_audio_stream;
   int bidirectional_audio_sample_rate;
   int clear_bidirectional_audio_buffer;
+  uint32_t playout_frames;   /* return-audio frames this call, for the debug line */
+  uint32_t playout_underruns;
 
   switch_codec_t raw_write_codec;
   int raw_write_codec_initialized;
