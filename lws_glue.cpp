@@ -918,27 +918,25 @@ extern "C" {
 switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
     if (!tech_pvt) return SWITCH_TRUE;
 
-    static uint32_t call_count = 0;
-    static uint32_t underrun_count = 0;
-    call_count++;
-
-    // Usar lock BLOQUEANTE - crítico para sincronização
+    // Blocking lock: the websocket thread fills this buffer while the media thread drains it.
     switch_mutex_lock(tech_pvt->mutex);
 
     CircularBuffer_t *cBuffer = (CircularBuffer_t *) tech_pvt->streamingPlayoutBuffer;
 
-    if (call_count % 50 == 0) {
-        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-                         "(%u) SISTEMA ATIVO #%u: Buffer=%zu samples, Underruns=%u\n",
-                         tech_pvt->id, call_count, cBuffer->size(), underrun_count);
+    // Counted per call (they were process-wide statics, shared and updated by every call's media thread).
+    // Debug only: at warning level this was a line a second for every call with return audio.
+    if (++tech_pvt->playout_frames % 50 == 0) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+                         "(%u) return audio: frame %u, %zu samples buffered, %u underruns\n",
+                         tech_pvt->id, tech_pvt->playout_frames, cBuffer->size(), tech_pvt->playout_underruns);
     }
 
-    // Lógica de clear buffer
+    // Clear the buffer (killAudio)
     if (tech_pvt->clear_bidirectional_audio_buffer) {
         cBuffer->clear();
         tech_pvt->clear_bidirectional_audio_buffer = false;
 
-        // Processar marcadores cleared (sua lógica atual)
+        // Report the markers cleared with the buffer
         if (nullptr != tech_pvt->pVecMarksInInventory) {
             std::deque<std::string>* pVecMarksInInventory = static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInInventory);
             std::deque<std::string>* pVecMarksInUse = static_cast<std::deque<std::string>*>(tech_pvt->pVecMarksInUse);
@@ -1006,8 +1004,8 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t* tech_pvt) {
                 switch_core_media_bug_set_write_replace_frame(bug, rframe);
 
             } else {
-                underrun_count++;
-                // Buffer vazio: enviar silêncio para evitar picotes
+                tech_pvt->playout_underruns++;
+                // Empty buffer: send silence rather than a gap
                 memset(fp, 0, samples_needed * sizeof(int16_t));
                 rframe->channels = 1;
                 rframe->datalen = samples_needed * sizeof(int16_t);
